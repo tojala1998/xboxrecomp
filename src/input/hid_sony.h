@@ -18,6 +18,20 @@ int sony_get(int n, XINPUT_STATE *st);
 
 /* Motor speeds as XInput's: strong = left (low frequency), weak = right. */
 void sony_rumble(int id, WORD strong, WORD weak);
+
+/* Remapping, for a settings menu. Buttons are numbered from 0 up to the first
+ * sony_button_name that is NULL; the first sony_target_count() of them are
+ * also what a button can be mapped to, as bits of a mask. sony_map_set works
+ * at once but is not saved: controller.ini is the caller's to write. */
+const char *sony_button_name(int button);
+int sony_target_count(void);
+DWORD sony_map_get(int button);
+void sony_map_set(int button, DWORD targets);
+
+/* The pad's own buttons held now, whatever they are mapped to, and the XInput
+ * buttons they would be without a map. */
+DWORD sony_held(int id);
+WORD sony_plain_buttons(DWORD held);
 #endif
 
 #endif

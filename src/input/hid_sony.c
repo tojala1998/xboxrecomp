@@ -54,6 +54,7 @@ typedef struct {
     USHORT         in_len, out_len, feat_len;
     SRWLOCK        lock;
     XINPUT_GAMEPAD pad;
+    DWORD          held;        /* the pad's own buttons, before the map */
     DWORD          packet;
     int            have;        /* a report has arrived */
     volatile LONG  rumble;      /* strong << 8 | weak, wanted */
@@ -435,6 +436,7 @@ static DWORD WINAPI reader(LPVOID arg)
                 if (!s->have || memcmp(&g, &s->pad, sizeof g))
                     s->packet++;
                 s->pad = g;
+                s->held = held;
                 s->have = 1;
                 ReleaseSRWLockExclusive(&s->lock);
             }
@@ -640,6 +642,59 @@ int sony_get(int n, XINPUT_STATE *st)
             return i;
     }
     return -1;
+}
+
+DWORD sony_held(int id)
+{
+    DWORD held = 0;
+    if (id >= 0 && id < SONY_MAX_PADS && s_pads[id].active) {
+        AcquireSRWLockShared(&s_pads[id].lock);
+        if (s_pads[id].have)
+            held = s_pads[id].held;
+        ReleaseSRWLockShared(&s_pads[id].lock);
+    }
+    return held;
+}
+
+WORD sony_plain_buttons(DWORD held)
+{
+    WORD w = 0;
+    int i;
+    for (i = 0; i < P_TARGETS; i++)
+        if (held & BIT(i))
+            w |= P_XINPUT[i];
+    return w;
+}
+
+const char *sony_button_name(int button)
+{
+    return button >= 0 && button < P_COUNT ? P_NAMES[button] : NULL;
+}
+
+int sony_target_count(void)
+{
+    return P_TARGETS;
+}
+
+DWORD sony_map_get(int button)
+{
+    DWORD m = 0;
+    sony_init();
+    if (button >= 0 && button < P_COUNT) {
+        AcquireSRWLockShared(&s_map_lock);
+        m = s_map[button];
+        ReleaseSRWLockShared(&s_map_lock);
+    }
+    return m;
+}
+
+void sony_map_set(int button, DWORD targets)
+{
+    if (button < 0 || button >= P_COUNT)
+        return;
+    AcquireSRWLockExclusive(&s_map_lock);
+    s_map[button] = targets & (BIT(P_TARGETS) - 1);
+    ReleaseSRWLockExclusive(&s_map_lock);
 }
 
 void sony_rumble(int id, WORD strong, WORD weak)

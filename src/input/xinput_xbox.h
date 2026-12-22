@@ -109,6 +109,18 @@ BOOL xbox_InputIsConnected(DWORD dwPort);
  * there is none. */
 BOOL xbox_InputPadPresent(DWORD dwPort);
 
+/* For a menu the host draws over the game (Windows). While it has the input the
+ * title reads a pad at rest, and goes on doing so after it lets go until every
+ * button is up, so the press that closed the menu does nothing in the game.
+ * L3 and R3 pressed together never reach the title: that opens the menu. */
+void xbox_InputOverlay(int open);
+int xbox_InputOverlayOpen(void);
+
+/* Player 1's pad for that menu: XInput button bits before any remapping, the
+ * left stick, and a Sony pad's own buttons (sony_button_name), else 0.
+ * Returns 0 when there is no pad, 1 for an XInput one and 2 for a Sony one. */
+int xbox_InputOverlayPad(WORD *buttons, SHORT *lx, SHORT *ly, DWORD *sony);
+
 /**
  * Get controller capabilities.
  */

@@ -491,26 +491,37 @@ static DWORD WINAPI mkb_thread(LPVOID unused)
 
 /* ---- poll side --------------------------------------------------------- */
 
+static volatile LONG s_on = -1;         /* -1: ask RECOMP_MKB */
+
 int mkb_enabled(void)
 {
-    static int on = -1;
-    if (on < 0) {
+    if (s_on < 0) {
+        int on;
         /* Opt-in, like RECOMP_KEYBOARD: a keyboard silently acting as
          * player 1 is surprising when a real pad is what you meant to use.
          * RECOMP_MKB=1 turns the layer on. */
         const char *v = getenv("RECOMP_MKB");
         on = v && *v && *v != '0';
-        if (on) {
-            mkb_config_once();
-            if (InterlockedCompareExchange(&s_thread_up, 0, 0) == 0) {
-                static LONG started = 0;
-                if (InterlockedCompareExchange(&started, 1, 0) == 0)
-                    CloseHandle(CreateThread(NULL, 0, mkb_thread,
-                                             NULL, 0, NULL));
-            }
-        }
+        mkb_set_enabled(on);
     }
-    return on;
+    return s_on;
+}
+
+void mkb_set_enabled(int on)
+{
+    if (on) {
+        static LONG started = 0;
+        mkb_config_once();
+        if (InterlockedCompareExchange(&started, 1, 0) == 0)
+            CloseHandle(CreateThread(NULL, 0, mkb_thread, NULL, 0, NULL));
+    }
+    InterlockedExchange(&s_on, on != 0);
+}
+
+int mkb_set_option(const char *key, const char *value)
+{
+    mkb_config_once();
+    return mkb_apply_kv(key, value);
 }
 
 /* The recompiled game's process is the foreground one. Raw input with
@@ -561,7 +572,7 @@ static void mkb_manage_cursor(int capture)
 
 int mkb_captured(void)
 {
-    return mkb_enabled() && s_thread_up && s_active && game_is_foreground();
+    return mkb_enabled() && s_thread_up && s_active && !xbox_InputOverlayOpen() && game_is_foreground();
 }
 
 /* Radial deadzone compensation: an input radius in [0..1] comes out as
@@ -631,12 +642,18 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
     int any = 0, i;
     static DWORD packet;
 
-    if (!pState || dwPort != 0 || !mkb_enabled())
+    if (!pState || dwPort != 0)
         return 0;
+    if (!mkb_enabled()) {
+        if (s_thread_up)                /* turned off while running */
+            mkb_manage_cursor(0);
+        return 0;
+    }
     if (!s_thread_up)
         return 0;
 
-    if (!s_active) {
+    /* A menu over the game has the pointer free, too. */
+    if (!s_active || xbox_InputOverlayOpen()) {
         mkb_manage_cursor(0);
         return 0;
     }

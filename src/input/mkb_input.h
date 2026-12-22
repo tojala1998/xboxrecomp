@@ -38,6 +38,12 @@ extern "C" {
 /* True when the layer is enabled (RECOMP_MKB not "0"). Cheap; cached. */
 int mkb_enabled(void);
 
+/* Turns the layer on or off while the title runs. */
+void mkb_set_enabled(int on);
+/* One [Mouse] key of mkb.ini ("sens", "invert_y", ...), applied at once and
+ * not saved. Returns 0 for an unknown key. */
+int mkb_set_option(const char *key, const char *value);
+
 /*
  * Merge the mouse+keyboard virtual pad on top of *pState, in place.
  * Buttons OR in, analog buttons take the larger value, and the aim

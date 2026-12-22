@@ -158,7 +158,7 @@ static int pad_in_use(const XINPUT_GAMEPAD *g)
         || abs(g->sThumbRX) > 12000 || abs(g->sThumbRY) > 12000;
 }
 
-DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+static DWORD game_state(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     XINPUT_STATE xi_state;
     DWORD result;
@@ -221,6 +221,71 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         mkb_merge(dwPort, pState);
 
     return ERROR_SUCCESS;
+}
+
+/* 0 the title has the input, 1 the overlay has it, 2 it closed with
+ * something still held. */
+static volatile LONG g_overlay;
+
+void xbox_InputOverlay(int open)
+{
+    if (open)
+        InterlockedExchange(&g_overlay, 1);
+    else
+        InterlockedCompareExchange(&g_overlay, 2, 1);
+}
+
+int xbox_InputOverlayOpen(void)
+{
+    return g_overlay == 1;
+}
+
+int xbox_InputOverlayPad(WORD *buttons, SHORT *lx, SHORT *ly, DWORD *sony)
+{
+    XINPUT_STATE st;
+    int id;
+
+    *buttons = 0;
+    *lx = *ly = 0;
+    *sony = 0;
+    if (port_state(0, &st) != ERROR_SUCCESS)
+        return 0;
+    id = g_port_sony[0];
+    *buttons = st.Gamepad.wButtons;
+    if (id >= 0) {
+        *sony = sony_held(id);
+        *buttons = sony_plain_buttons(*sony);
+    }
+    *lx = st.Gamepad.sThumbLX;
+    *ly = st.Gamepad.sThumbLY;
+    return id >= 0 ? 2 : 1;
+}
+
+static int at_rest(const XBOX_INPUT_STATE *s)
+{
+    int i;
+    for (i = 0; i < 8; i++)
+        if (s->Gamepad.bAnalogButtons[i] > 40)
+            return 0;
+    return !s->Gamepad.wButtons;
+}
+
+DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+{
+    static DWORD bump;
+    const WORD chord = XBOX_GAMEPAD_LEFT_THUMB | XBOX_GAMEPAD_RIGHT_THUMB;
+    DWORD result = game_state(dwPort, pState);
+
+    if (result != ERROR_SUCCESS || dwPort != 0)
+        return result;
+    if (g_overlay == 2 && at_rest(pState))
+        InterlockedCompareExchange(&g_overlay, 0, 2);
+    if (g_overlay) {
+        memset(&pState->Gamepad, 0, sizeof pState->Gamepad);
+        pState->dwPacketNumber += ++bump;       /* a change, so it is read */
+    } else if ((pState->Gamepad.wButtons & chord) == chord)
+        pState->Gamepad.wButtons &= (WORD)~chord;
+    return result;
 }
 
 DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
