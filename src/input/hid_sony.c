@@ -21,6 +21,11 @@
  *
  * RECOMP_SONY_HID=0 turns this off (a remapper such as DS4Windows already
  * presents the pad as an Xbox one).
+ *
+ * Every button can be remapped in controller.ini beside the .exe (or
+ * RECOMP_PAD_INI), the DualSense Edge's back and Fn buttons included. The
+ * file is read again when it changes, so a layout can be tried while playing.
+ * Without it the pad works as an Xbox one and the extra buttons do nothing.
  */
 #ifdef _WIN32
 
@@ -43,7 +48,7 @@ enum { KIND_DS4, KIND_DS };
 
 typedef struct {
     volatile LONG  active;      /* reader thread running */
-    int            kind, bt;
+    int            kind, bt, edge;
     HANDLE         h;
     wchar_t        path[512];
     USHORT         in_len, out_len, feat_len;
@@ -57,6 +62,156 @@ typedef struct {
 } SonyPad;
 
 static SonyPad s_pads[SONY_MAX_PADS];
+
+/* The pad's own buttons. Those up to P_R3 are also what a button can be
+ * mapped to, in the same order. */
+enum {
+    P_UP, P_RIGHT, P_DOWN, P_LEFT, P_SQUARE, P_CROSS, P_CIRCLE, P_TRIANGLE,
+    P_L1, P_R1, P_L2, P_R2, P_CREATE, P_OPTIONS, P_L3, P_R3,
+    P_TARGETS,
+    P_TOUCHPAD = P_TARGETS, P_PS, P_MUTE, P_FN_LEFT, P_FN_RIGHT, P_BACK_LEFT, P_BACK_RIGHT,
+    P_COUNT
+};
+#define BIT(n) (1u << (n))
+#define TRIGGER_ON 64            /* how far L2/R2 travel to press a button */
+
+static const char *const P_NAMES[P_COUNT] = {
+    "Up", "Right", "Down", "Left", "Square", "Cross", "Circle", "Triangle",
+    "L1", "R1", "L2", "R2", "Create", "Options", "L3", "R3",
+    "Touchpad", "PS", "Mute", "FnLeft", "FnRight", "BackLeft", "BackRight"
+};
+static const WORD P_XINPUT[P_TARGETS] = {
+    XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT,
+    XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_Y,
+    XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER, 0, 0,     /* L2, R2: triggers */
+    XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_START, XINPUT_GAMEPAD_LEFT_THUMB, XINPUT_GAMEPAD_RIGHT_THUMB
+};
+
+static SRWLOCK  s_map_lock = SRWLOCK_INIT;
+static DWORD    s_map[P_COUNT];  /* targets each button presses */
+static FILETIME s_map_time;
+static int      s_map_file;      /* the map came from controller.ini */
+
+static void map_defaults(DWORD *map)
+{
+    int i;
+    memset(map, 0, P_COUNT * sizeof *map);
+    for (i = 0; i < P_TARGETS; i++)
+        map[i] = BIT(i);
+    map[P_TOUCHPAD] = BIT(P_CREATE);
+}
+
+static int button_id(const char *name, int count)
+{
+    int i;
+    for (i = 0; i < count; i++)
+        if (!_stricmp(name, P_NAMES[i]))
+            return i;
+    return -1;
+}
+
+/* One line, "Button = Target, Target". Nothing after the = turns it off. */
+static void map_line(DWORD *map, char *line)
+{
+    char *eq, *key, *tok, *ctx = NULL;
+    DWORD want = 0;
+    int b;
+
+    line[strcspn(line, ";\r\n")] = 0;
+    eq = strchr(line, '=');
+    if (!eq)
+        return;                                     /* blank, comment, [section] */
+    *eq = 0;
+    key = strtok_s(line, " \t", &ctx);
+    if (!key)
+        return;
+    b = button_id(key, P_COUNT);
+    if (b < 0) {
+        fprintf(stderr, "  [sony] controller.ini: unknown button \"%s\"\n", key);
+        return;
+    }
+    ctx = NULL;
+    for (tok = strtok_s(eq + 1, ", \t", &ctx); tok; tok = strtok_s(NULL, ", \t", &ctx)) {
+        int t = button_id(tok, P_TARGETS);
+        if (t >= 0)
+            want |= BIT(t);
+        else if (_stricmp(tok, "None"))
+            fprintf(stderr, "  [sony] controller.ini: %s can't be mapped to \"%s\"\n", key, tok);
+    }
+    map[b] = want;
+}
+
+/* Reads controller.ini if it is new or has changed. */
+static void map_load(void)
+{
+    static char path[MAX_PATH];
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    DWORD map[P_COUNT];
+    char line[512];
+    FILE *f;
+
+    if (!path[0]) {
+        const char *e = getenv("RECOMP_PAD_INI");
+        char *slash;
+        if (e && *e)
+            lstrcpynA(path, e, sizeof path);
+        else {
+            DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
+            slash = n && n < sizeof path ? strrchr(path, '\\') : NULL;
+            if (!slash || (size_t)(slash + 1 - path) + sizeof "controller.ini" > sizeof path) {
+                path[0] = 0;
+                return;
+            }
+            strcpy(slash + 1, "controller.ini");
+        }
+    }
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &info)) {
+        if (!s_map_file)
+            return;
+        map_defaults(map);                          /* deleted: back to normal */
+        s_map_file = 0;
+    } else {
+        if (s_map_file && !CompareFileTime(&info.ftLastWriteTime, &s_map_time))
+            return;
+        f = fopen(path, "r");
+        if (!f)
+            return;                                 /* being saved: next time */
+        map_defaults(map);
+        while (fgets(line, sizeof line, f))
+            map_line(map, line);
+        fclose(f);
+        s_map_time = info.ftLastWriteTime;
+        s_map_file = 1;
+    }
+    AcquireSRWLockExclusive(&s_map_lock);
+    memcpy(s_map, map, sizeof s_map);
+    ReleaseSRWLockExclusive(&s_map_lock);
+    fprintf(stderr, "  [sony] controller layout loaded\n");
+}
+
+/* What the held buttons press. L2 and R2 stay analog on a trigger. */
+static void map_apply(XINPUT_GAMEPAD *g, DWORD held, BYTE l2, BYTE r2)
+{
+    int i, t;
+    g->wButtons = 0;
+    g->bLeftTrigger = g->bRightTrigger = 0;
+    AcquireSRWLockShared(&s_map_lock);
+    for (i = 0; i < P_COUNT; i++) {
+        BYTE v = i == P_L2 ? l2 : i == P_R2 ? r2 : (held & BIT(i)) ? 255 : 0;
+        if (!v)
+            continue;
+        if ((s_map[i] & BIT(P_L2)) && v > g->bLeftTrigger)
+            g->bLeftTrigger = v;
+        if ((s_map[i] & BIT(P_R2)) && v > g->bRightTrigger)
+            g->bRightTrigger = v;
+        if (v < TRIGGER_ON)
+            continue;
+        for (t = 0; t < P_TARGETS; t++)
+            if (s_map[i] & BIT(t))
+                g->wButtons |= P_XINPUT[t];
+    }
+    ReleaseSRWLockShared(&s_map_lock);
+}
 static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
 static int s_off;
 
@@ -92,59 +247,67 @@ static SHORT axis(BYTE v, int flip)
 }
 
 /* Hat, face buttons and the rest, common to both pads. */
-static void buttons(XINPUT_GAMEPAD *g, BYTE hatface, BYTE b, BYTE ps)
+static DWORD buttons(BYTE hatface, BYTE b, BYTE ps)
 {
-    static const WORD hat[9] = {
-        XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_RIGHT,
-        XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_DOWN | XINPUT_GAMEPAD_DPAD_RIGHT,
-        XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_DOWN | XINPUT_GAMEPAD_DPAD_LEFT,
-        XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_LEFT, 0
+    static const DWORD hat[8] = {
+        BIT(P_UP), BIT(P_UP) | BIT(P_RIGHT), BIT(P_RIGHT), BIT(P_DOWN) | BIT(P_RIGHT),
+        BIT(P_DOWN), BIT(P_DOWN) | BIT(P_LEFT), BIT(P_LEFT), BIT(P_UP) | BIT(P_LEFT)
     };
-    WORD w = (hatface & 0x0F) < 9 ? hat[hatface & 0x0F] : 0;
-    if (hatface & 0x10) w |= XINPUT_GAMEPAD_X;              /* square */
-    if (hatface & 0x20) w |= XINPUT_GAMEPAD_A;              /* cross */
-    if (hatface & 0x40) w |= XINPUT_GAMEPAD_B;              /* circle */
-    if (hatface & 0x80) w |= XINPUT_GAMEPAD_Y;              /* triangle */
-    if (b & 0x01) w |= XINPUT_GAMEPAD_LEFT_SHOULDER;
-    if (b & 0x02) w |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
-    if (b & 0x10) w |= XINPUT_GAMEPAD_BACK;                 /* Share / Create */
-    if (b & 0x20) w |= XINPUT_GAMEPAD_START;                /* Options */
-    if (b & 0x40) w |= XINPUT_GAMEPAD_LEFT_THUMB;
-    if (b & 0x80) w |= XINPUT_GAMEPAD_RIGHT_THUMB;
-    if (ps & 0x02) w |= XINPUT_GAMEPAD_BACK;                /* touchpad click */
-    g->wButtons = w;
+    DWORD w = (hatface & 0x0F) < 8 ? hat[hatface & 0x0F] : 0;
+    if (hatface & 0x10) w |= BIT(P_SQUARE);
+    if (hatface & 0x20) w |= BIT(P_CROSS);
+    if (hatface & 0x40) w |= BIT(P_CIRCLE);
+    if (hatface & 0x80) w |= BIT(P_TRIANGLE);
+    if (b & 0x01) w |= BIT(P_L1);
+    if (b & 0x02) w |= BIT(P_R1);
+    if (b & 0x10) w |= BIT(P_CREATE);                       /* Share on a DualShock 4 */
+    if (b & 0x20) w |= BIT(P_OPTIONS);
+    if (b & 0x40) w |= BIT(P_L3);
+    if (b & 0x80) w |= BIT(P_R3);
+    if (ps & 0x01) w |= BIT(P_PS);
+    if (ps & 0x02) w |= BIT(P_TOUCHPAD);
+    return w;
 }
 
 /* p at LX: LX LY RX RY hat|face buttons PS L2 R2 */
-static void parse_ds4_layout(XINPUT_GAMEPAD *g, const BYTE *p)
+static DWORD parse_ds4_layout(XINPUT_GAMEPAD *g, const BYTE *p)
 {
+    DWORD held = buttons(p[4], p[5], p[6]);     /* p[6] above the low two bits is a counter */
     g->sThumbLX = axis(p[0], 0); g->sThumbLY = axis(p[1], 1);
     g->sThumbRX = axis(p[2], 0); g->sThumbRY = axis(p[3], 1);
-    buttons(g, p[4], p[5], p[6]);
-    g->bLeftTrigger = p[7];
-    g->bRightTrigger = p[8];
+    map_apply(g, held, p[7], p[8]);
+    return held;
 }
 
-/* p at LX: LX LY RX RY L2 R2 counter hat|face buttons PS */
-static void parse_ds_layout(XINPUT_GAMEPAD *g, const BYTE *p)
+/* p at LX: LX LY RX RY L2 R2 counter hat|face buttons PS. The Edge's extra
+ * buttons are the top four bits of the last one. */
+static DWORD parse_ds_layout(XINPUT_GAMEPAD *g, const BYTE *p, int edge)
 {
+    DWORD held = buttons(p[7], p[8], p[9]);
+    if (p[9] & 0x04) held |= BIT(P_MUTE);
+    if (edge) {
+        if (p[9] & 0x10) held |= BIT(P_FN_LEFT);
+        if (p[9] & 0x20) held |= BIT(P_FN_RIGHT);
+        if (p[9] & 0x40) held |= BIT(P_BACK_LEFT);
+        if (p[9] & 0x80) held |= BIT(P_BACK_RIGHT);
+    }
     g->sThumbLX = axis(p[0], 0); g->sThumbLY = axis(p[1], 1);
     g->sThumbRX = axis(p[2], 0); g->sThumbRY = axis(p[3], 1);
-    g->bLeftTrigger = p[4];
-    g->bRightTrigger = p[5];
-    buttons(g, p[7], p[8], p[9]);
+    map_apply(g, held, p[4], p[5]);
+    return held;
 }
 
-static int parse(SonyPad *s, const BYTE *r, DWORD n, XINPUT_GAMEPAD *g)
+/* *held: the pad's own buttons, before the map. */
+static int parse(SonyPad *s, const BYTE *r, DWORD n, XINPUT_GAMEPAD *g, DWORD *held)
 {
     memset(g, 0, sizeof *g);
     if (s->kind == KIND_DS4) {
-        if (r[0] == 0x01 && n >= 10) { parse_ds4_layout(g, r + 1); return 1; }
-        if (r[0] == 0x11 && n >= 12) { parse_ds4_layout(g, r + 3); return 1; }
+        if (r[0] == 0x01 && n >= 10) { *held = parse_ds4_layout(g, r + 1); return 1; }
+        if (r[0] == 0x11 && n >= 12) { *held = parse_ds4_layout(g, r + 3); return 1; }
     } else {
-        if (r[0] == 0x01 && !s->bt && n >= 11) { parse_ds_layout(g, r + 1); return 1; }
-        if (r[0] == 0x01 && s->bt && n >= 10)  { parse_ds4_layout(g, r + 1); return 1; }
-        if (r[0] == 0x31 && n >= 12)           { parse_ds_layout(g, r + 2); return 1; }
+        if (r[0] == 0x01 && !s->bt && n >= 11) { *held = parse_ds_layout(g, r + 1, s->edge); return 1; }
+        if (r[0] == 0x01 && s->bt && n >= 10)  { *held = parse_ds4_layout(g, r + 1); return 1; }
+        if (r[0] == 0x31 && n >= 12)           { *held = parse_ds_layout(g, r + 2, s->edge); return 1; }
     }
     return 0;
 }
@@ -217,7 +380,7 @@ static DWORD WINAPI reader(LPVOID arg)
     DWORD n;
     int pending = 0;
     DWORD reports = 0, beat = GetTickCount(), why = 0;
-    WORD last_btn = 0xFFFF;
+    DWORD last_held = ~0u;
     BYTE last_lt = 0, last_rt = 0;
 
     memset(&ov, 0, sizeof ov);
@@ -249,21 +412,22 @@ static DWORD WINAPI reader(LPVOID arg)
         w = WaitForSingleObject(ov.hEvent, 50);
         if (w == WAIT_OBJECT_0) {
             XINPUT_GAMEPAD g;
+            DWORD held = 0;
             pending = 0;
             if (!GetOverlappedResult(s->h, &ov, &n, FALSE)) {
                 why = GetLastError();
                 break;
             }
             reports++;
-            if (n && parse(s, buf, n, &g)) {
+            if (n && parse(s, buf, n, &g, &held)) {
                 /* Diagnostics (spyro.log with Log = 1): each change of the
                  * buttons, or a trigger crossing half way. */
-                if (g.wButtons != last_btn || (g.bLeftTrigger > 127) != (last_lt > 127)
+                if (held != last_held || (g.bLeftTrigger > 127) != (last_lt > 127)
                         || (g.bRightTrigger > 127) != (last_rt > 127)) {
-                    fprintf(stderr, "  [sony] id %d report %02X len %lu: buttons %04X LT %u RT %u",
-                            (int)(s - s_pads), buf[0], n, g.wButtons, g.bLeftTrigger, g.bRightTrigger);
+                    fprintf(stderr, "  [sony] id %d report %02X len %lu: held %06lX buttons %04X LT %u RT %u",
+                            (int)(s - s_pads), buf[0], n, (unsigned long)held, g.wButtons, g.bLeftTrigger, g.bRightTrigger);
                     fputc(10, stderr);
-                    last_btn = g.wButtons;
+                    last_held = held;
                     last_lt = g.bLeftTrigger;
                     last_rt = g.bRightTrigger;
                 }
@@ -324,7 +488,7 @@ static void try_open(const wchar_t *path)
     PHIDP_PREPARSED_DATA pp;
     HIDP_CAPS caps;
     HANDLE h;
-    int kind, i;
+    int kind, i, edge;
     SonyPad *s = NULL;
 
     if (already_open(path))
@@ -336,6 +500,7 @@ static void try_open(const wchar_t *path)
         return;
     a.Size = sizeof a;
     kind = HidD_GetAttributes(h, &a) && a.VendorID == SONY_VID ? pad_kind(a.ProductID) : -1;
+    edge = kind == KIND_DS && a.ProductID == 0x0DF2;
     CloseHandle(h);
     if (kind < 0)
         return;
@@ -365,6 +530,7 @@ static void try_open(const wchar_t *path)
         return;
     }
     s->kind = kind;
+    s->edge = edge;
     s->bt = wcsstr(path, L"00001124-0000-1000-8000-00805f9b34fb") != NULL
          || wcsstr(path, L"00001124-0000-1000-8000-00805F9B34FB") != NULL;
     s->h = h;
@@ -386,7 +552,7 @@ static void try_open(const wchar_t *path)
         }
         CloseHandle(t);
     }
-    fprintf(stderr, "  [input] %s over %s\n", kind == KIND_DS ? "DualSense" : "DualShock 4",
+    fprintf(stderr, "  [input] %s over %s\n", edge ? "DualSense Edge" : kind == KIND_DS ? "DualSense" : "DualShock 4",
             s->bt ? "Bluetooth" : "USB");
     fflush(stderr);
 }
@@ -423,6 +589,7 @@ static DWORD WINAPI scanner(LPVOID arg)
 {
     (void)arg;
     for (;;) {
+        map_load();
         scan();
         Sleep(2000);
     }
@@ -439,6 +606,8 @@ static BOOL CALLBACK start(PINIT_ONCE once, PVOID param, PVOID *ctx)
         InitializeSRWLock(&s_pads[i].lock);
     if (s_off)
         return TRUE;
+    map_defaults(s_map);
+    map_load();
     scan();
     t = CreateThread(NULL, 0, scanner, NULL, 0, NULL);
     if (t)
