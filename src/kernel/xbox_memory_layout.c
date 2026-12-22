@@ -1315,8 +1315,17 @@ uint32_t xbox_Nv2aFenceWordVa(void)
     return 0;
 }
 
+/* Set by a title whose KickOff doesn't wait for the PFB flush, and so can get
+ * ahead of the executor: its fences then only count as reached once every
+ * command handed over has been executed. PGRAPH's copy follows, which D3D
+ * compares with the fence while it waits for idle. */
+volatile LONG g_xbox_fence_strict;
+
 static void fence_mirrors_tick(void)
 {
+    const LONG strict = g_xbox_fence_strict;
+    volatile uint32_t *reg_put = xbox_Nv2aRegPtr(NV2A_USER_DMA_PUT), *reg_get = xbox_Nv2aRegPtr(NV2A_USER_DMA_GET);
+
     for (int i = 0; i < g_fence_mirror_count; i++) {
         uint32_t dev, get_ptr;
 
@@ -1337,6 +1346,12 @@ static void fence_mirrors_tick(void)
             uint32_t put =
                 *(volatile uint32_t *)((uintptr_t)(dev + g_fence_mirrors[i].put_off)
                                        + g_memory_offset);
+            if (strict) {
+                /* after the count is read: a kick since then leaves PUT ahead */
+                if (*reg_put != *reg_get)
+                    continue;
+                *xbox_Nv2aRegPtr(0x400B10) = put << 2;
+            }
             if (*fence != put)
                 *fence = put;
         }
@@ -1458,6 +1473,17 @@ static void nv2a_ack_busy_bits(int flip_held)
 void xbox_Nv2aAckBusyBits(void)
 {
     nv2a_ack_busy_bits(0);
+}
+
+/* Only the kickoff's bit. Cheap enough for the walker to ask before every
+ * command: a title kicks hundreds of times a frame and spins on each. */
+void xbox_Nv2aAckKick(void)
+{
+    volatile uint32_t *regs = (volatile uint32_t *)g_nv2a_memory;
+    volatile uint32_t *r = (volatile uint32_t *)((char *)regs + NV2A_ACK_PFB_FLUSH);
+
+    if (regs && (*r & 0x10000u))
+        InterlockedAnd((volatile LONG *)r, (LONG)~0x10000u);
 }
 
 /* One word of the NV2A register file (offset from the register base), or NULL

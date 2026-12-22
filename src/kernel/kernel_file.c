@@ -417,6 +417,30 @@ static void overlay_apply(HANDLE h, uint64_t pos, uint8_t *buf, DWORD got)
     ReleaseSRWLockShared(&s_overlay_lock);
 }
 
+/* Spans past the file's end: the file has no bytes there, the overlay does.
+ * Returns how many bytes of the read there are now. */
+static DWORD overlay_past_end(HANDLE h, uint64_t pos, uint8_t *buf, DWORD got, DWORD want)
+{
+    int k;
+    AcquireSRWLockShared(&s_overlay_lock);
+    for (k = 0; k < OVERLAY_MAX; k++) {
+        OVERLAY *o = &s_overlay[k];
+        uint32_t i;
+        if (o->h != h) continue;
+        for (i = 0; i < o->n && got < want; i++) {      /* in order of offset */
+            const uint64_t at = pos + got, end = o->off[i] + o->len[i];
+            DWORD m;
+            if (at < o->off[i] || at >= end) continue;
+            m = end - at < want - got ? (DWORD)(end - at) : want - got;
+            if (!overlay_read_at(o->data, o->at[i] + (at - o->off[i]), buf + got, m)) break;
+            got += m;
+        }
+        break;
+    }
+    ReleaseSRWLockShared(&s_overlay_lock);
+    return got;
+}
+
 static int overlay_has(HANDLE h)
 {
     int k, found = 0;
@@ -616,8 +640,19 @@ NTSTATUS __stdcall xbox_NtReadFile(
     }
 
     if (result || GetLastError() == ERROR_HANDLE_EOF) {
-        if (overlaid)
+        if (overlaid) {
+            DWORD all;
             overlay_apply(FileHandle, (uint64_t)pos.QuadPart, (uint8_t *)Buffer, bytes_read);
+            all = bytes_read < Length
+                ? overlay_past_end(FileHandle, (uint64_t)pos.QuadPart, (uint8_t *)Buffer, bytes_read, Length)
+                : bytes_read;
+            if (all != bytes_read) {    /* the file pointer follows the bytes served */
+                LARGE_INTEGER to;
+                to.QuadPart = pos.QuadPart + all;
+                SetFilePointerEx(FileHandle, to, NULL, FILE_BEGIN);
+                bytes_read = all;
+            }
+        }
         IoStatusBlock->Information = bytes_read;
         if (bytes_read == 0 && Length > 0) {
             IoStatusBlock->Status = STATUS_END_OF_FILE;
