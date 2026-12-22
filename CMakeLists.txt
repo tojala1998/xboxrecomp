@@ -90,7 +90,11 @@ endif()
 option(XBOXRECOMP_BUILD_TESTS "Build the C regression tests" ON)
 if(XBOXRECOMP_BUILD_TESTS)
     enable_testing()
-    add_subdirectory(tests/mmx_helpers)
-    add_subdirectory(tests/xmm_helpers)
+    # Skipped when absent, so a checkout without them still configures.
+    foreach(t mmx_helpers xmm_helpers)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}/CMakeLists.txt")
+            add_subdirectory(tests/${t})
+        endif()
+    endforeach()
 endif()
 
