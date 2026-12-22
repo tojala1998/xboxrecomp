@@ -59,10 +59,13 @@ typedef struct {
     int            have;        /* a report has arrived */
     volatile LONG  rumble;      /* strong << 8 | weak, wanted */
     LONG           rumble_sent;
+    volatile LONG  light;       /* 0xRRGGBB wanted, or -1 to leave the light bar alone */
+    LONG           light_sent;
     BYTE           seq;
 } SonyPad;
 
 static SonyPad s_pads[SONY_MAX_PADS];
+static volatile LONG s_light = -1;      /* for pads yet to be connected, too */
 
 /* The pad's own buttons. Those up to P_R3 are also what a button can be
  * mapped to, in the same order. */
@@ -313,9 +316,12 @@ static int parse(SonyPad *s, const BYTE *r, DWORD n, XINPUT_GAMEPAD *g, DWORD *h
     return 0;
 }
 
-static void send_rumble(SonyPad *s, LONG want)
+/* One output report: the motors, and the light bar once a colour was asked for. */
+static void send_output(SonyPad *s, LONG want, LONG light)
 {
-    BYTE strong = (BYTE)(want >> 8), weak = (BYTE)want;
+    const BYTE strong = (BYTE)(want >> 8), weak = (BYTE)want;
+    const BYTE red = (BYTE)(light >> 16), green = (BYTE)(light >> 8), blue = (BYTE)light;
+    const int lit = light >= 0;
     BYTE *b;
     DWORD len = s->out_len, done;
     OVERLAPPED ov;
@@ -328,15 +334,19 @@ static void send_rumble(SonyPad *s, LONG want)
     if (!b)
         return;
     if (s->kind == KIND_DS4 && !s->bt) {
-        b[0] = 0x05; b[1] = 0x01; b[4] = weak; b[5] = strong;
+        b[0] = 0x05; b[1] = lit ? 0x03 : 0x01; b[4] = weak; b[5] = strong;
+        if (lit) { b[6] = red; b[7] = green; b[8] = blue; }
     } else if (s->kind == KIND_DS4) {
         DWORD c;
-        b[0] = 0x11; b[1] = 0xC0; b[2] = 0x20; b[3] = 0x01; b[6] = weak; b[7] = strong;
+        b[0] = 0x11; b[1] = 0xC0; b[2] = 0x20; b[3] = lit ? 0x03 : 0x01; b[6] = weak; b[7] = strong;
+        if (lit) { b[8] = red; b[9] = green; b[10] = blue; }
         c = crc32_bt(b, 74);
         memcpy(b + 74, &c, 4);
     } else {
         /* DualSense common block: flags (compatible vibration, haptics
-         * select), flags, right (weak) motor, left (strong) motor. */
+         * select), flags (the light bar's colour), right (weak) motor, left
+         * (strong) motor. Further on, before the first colour, the light bar's
+         * own start-up animation is told to let go; then the colour. */
         BYTE *e;
         if (s->bt) {
             b[0] = 0x31;
@@ -348,6 +358,11 @@ static void send_rumble(SonyPad *s, LONG want)
             e = b + 1;
         }
         e[0] = 0x03; e[2] = weak; e[3] = strong;
+        if (lit && e + 47 <= b + len) {
+            e[1] = 0x04;
+            if (s->light_sent == -1) { e[1] = 0; e[38] = 0x02; e[41] = 0x02; }
+            else { e[44] = red; e[45] = green; e[46] = blue; }
+        }
         if (s->bt) {
             DWORD c = crc32_bt(b, 74);
             memcpy(b + 74, &c, 4);
@@ -371,6 +386,7 @@ static void send_rumble(SonyPad *s, LONG want)
     }
     free(b);
     s->rumble_sent = want;
+    s->light_sent = lit && s->light_sent == -1 ? -2 : light;    /* the colour goes out next time */
 }
 
 static DWORD WINAPI reader(LPVOID arg)
@@ -401,7 +417,7 @@ static DWORD WINAPI reader(LPVOID arg)
 
     for (;;) {
         DWORD w;
-        LONG want;
+        LONG want, light;
         if (!pending) {
             ResetEvent(ov.hEvent);
             if (!ReadFile(s->h, buf, s->in_len, NULL, &ov) && GetLastError() != ERROR_IO_PENDING) {
@@ -452,8 +468,9 @@ static DWORD WINAPI reader(LPVOID arg)
             beat = GetTickCount();
         }
         want = s->rumble;
-        if (want != s->rumble_sent)
-            send_rumble(s, want);
+        light = s->light;
+        if (want != s->rumble_sent || light != s->light_sent)
+            send_output(s, want, light);
     }
     if (pending) {
         CancelIoEx(s->h, &ov);
@@ -543,6 +560,8 @@ static void try_open(const wchar_t *path)
     s->have = 0;
     s->rumble = 0;
     s->rumble_sent = 0;
+    s->light = s_light;
+    s->light_sent = -1;
     InterlockedExchange(&s->active, 1);
     {
         HANDLE t = CreateThread(NULL, 0, reader, s, 0, NULL);
@@ -702,6 +721,15 @@ void sony_rumble(int id, WORD strong, WORD weak)
     if (id < 0 || id >= SONY_MAX_PADS || !s_pads[id].active)
         return;
     InterlockedExchange(&s_pads[id].rumble, (LONG)((strong >> 8) << 8 | (weak >> 8)));
+}
+
+void sony_light(LONG rgb)
+{
+    int i;
+    if (rgb < 0 || InterlockedExchange(&s_light, rgb) == rgb)
+        return;
+    for (i = 0; i < SONY_MAX_PADS; i++)
+        InterlockedExchange(&s_pads[i].light, rgb);
 }
 
 #endif /* _WIN32 */

@@ -114,6 +114,8 @@ BOOL xbox_InputPadPresent(DWORD dwPort);
  * button is up, so the press that closed the menu does nothing in the game.
  * L3 and R3 pressed together never reach the title: that opens the menu. */
 void xbox_InputOverlay(int open);
+/* Presses these of controller 1's digital buttons for the title, for so long. */
+void xbox_InputPress(WORD buttons, DWORD ms);
 int xbox_InputOverlayOpen(void);
 
 /* Player 1's pad for that menu: XInput button bits before any remapping, the

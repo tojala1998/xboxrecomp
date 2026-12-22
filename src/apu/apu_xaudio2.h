@@ -23,6 +23,9 @@ void xa2_shutdown(void);
 /* Returns 1 if XAudio2 is active. */
 int xa2_is_active(void);
 
+/* The loudness of everything, 0 to 1. What plays goes on playing. */
+void xa2_set_volume(float volume);
+
 /* Submit interleaved stereo 16-bit samples. Returns 1 if accepted. */
 int xa2_submit_samples(const int16_t *samples, int num_samples);
 

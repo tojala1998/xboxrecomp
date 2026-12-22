@@ -156,6 +156,11 @@ void xa2_shutdown(void)
     g_initialized = 0;
 }
 
+void xa2_set_volume(float volume)
+{
+    (void)volume;       /* not here yet */
+}
+
 int xa2_is_active(void)
 {
     return g_initialized;

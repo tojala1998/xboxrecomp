@@ -240,6 +240,15 @@ int xbox_InputOverlayOpen(void)
     return g_overlay == 1;
 }
 
+/* A press of the port's own making: these buttons, until that time. */
+static volatile LONG g_press, g_press_until;
+
+void xbox_InputPress(WORD buttons, DWORD ms)
+{
+    g_press_until = (LONG)(GetTickCount() + ms);
+    InterlockedExchange(&g_press, buttons);
+}
+
 static int g_pad_in_use;
 
 int xbox_InputPadInUse(void)
@@ -300,6 +309,13 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         pState->dwPacketNumber += ++bump;       /* a change, so it is read */
     } else if ((pState->Gamepad.wButtons & chord) == chord)
         pState->Gamepad.wButtons &= (WORD)~chord;
+    if (g_press) {
+        if ((LONG)(GetTickCount() - (DWORD)g_press_until) < 0)
+            pState->Gamepad.wButtons |= (WORD)g_press;
+        else
+            InterlockedExchange(&g_press, 0);
+        pState->dwPacketNumber += ++bump;
+    }
     return result;
 }
 

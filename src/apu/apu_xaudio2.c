@@ -162,6 +162,13 @@ void xa2_shutdown(void)
     g_xa2_initialized = 0;
 }
 
+/* The loudness of everything, 0 to 1. What plays goes on playing. */
+void xa2_set_volume(float volume)
+{
+    if (g_xa2_master)
+        IXAudio2MasteringVoice_SetVolume(g_xa2_master, volume, XAUDIO2_COMMIT_NOW);
+}
+
 int xa2_is_active(void)
 {
     return g_xa2_initialized;

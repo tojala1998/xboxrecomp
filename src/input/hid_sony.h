@@ -19,6 +19,10 @@ int sony_get(int n, XINPUT_STATE *st);
 /* Motor speeds as XInput's: strong = left (low frequency), weak = right. */
 void sony_rumble(int id, WORD strong, WORD weak);
 
+/* The light bar of every connected pad, 0xRRGGBB. Left as the pad has it until
+ * the first call. */
+void sony_light(LONG rgb);
+
 /* Remapping, for a settings menu. Buttons are numbered from 0 up to the first
  * sony_button_name that is NULL; the first sony_target_count() of them are
  * also what a button can be mapped to, as bits of a mask. sony_map_set works
