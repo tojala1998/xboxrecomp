@@ -120,6 +120,9 @@ int xbox_InputOverlayOpen(void);
  * left stick, and a Sony pad's own buttons (sony_button_name), else 0.
  * Returns 0 when there is no pad, 1 for an XInput one and 2 for a Sony one. */
 int xbox_InputOverlayPad(WORD *buttons, SHORT *lx, SHORT *ly, DWORD *sony);
+/* Whether anything on that pad was held or pushed at the last
+ * xbox_InputOverlayPad call. */
+int xbox_InputPadInUse(void);
 
 /**
  * Get controller capabilities.

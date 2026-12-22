@@ -240,6 +240,18 @@ int xbox_InputOverlayOpen(void)
     return g_overlay == 1;
 }
 
+static int g_pad_in_use;
+
+int xbox_InputPadInUse(void)
+{
+    return g_pad_in_use;
+}
+
+static int pushed(SHORT v)
+{
+    return v > 10000 || v < -10000;     /* well past a worn stick's drift */
+}
+
 int xbox_InputOverlayPad(WORD *buttons, SHORT *lx, SHORT *ly, DWORD *sony)
 {
     XINPUT_STATE st;
@@ -248,6 +260,7 @@ int xbox_InputOverlayPad(WORD *buttons, SHORT *lx, SHORT *ly, DWORD *sony)
     *buttons = 0;
     *lx = *ly = 0;
     *sony = 0;
+    g_pad_in_use = 0;
     if (port_state(0, &st) != ERROR_SUCCESS)
         return 0;
     id = g_port_sony[0];
@@ -258,6 +271,8 @@ int xbox_InputOverlayPad(WORD *buttons, SHORT *lx, SHORT *ly, DWORD *sony)
     }
     *lx = st.Gamepad.sThumbLX;
     *ly = st.Gamepad.sThumbLY;
+    g_pad_in_use = *buttons || *sony || st.Gamepad.bLeftTrigger > 40 || st.Gamepad.bRightTrigger > 40
+                || pushed(*lx) || pushed(*ly) || pushed(st.Gamepad.sThumbRX) || pushed(st.Gamepad.sThumbRY);
     return id >= 0 ? 2 : 1;
 }
 
