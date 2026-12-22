@@ -1122,13 +1122,27 @@ static void apu_irq_stats_line(void)
     s_irq_next_ns = now + 5000000000ull;
 }
 
+/* Everything that plays stops where it is, and goes on from there. */
+static volatile bool g_apu_held;
+
+void mcpx_apu_hold(int hold)
+{
+    extern MCPXAPUState *g_state;
+    if (!g_state || g_apu_held == (hold != 0))
+        return;
+    qemu_mutex_lock(&g_state->lock);
+    g_apu_held = hold != 0;
+    qemu_cond_signal(&g_state->cond);
+    qemu_mutex_unlock(&g_state->lock);
+}
+
 static void *mcpx_apu_frame_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
     qemu_mutex_lock(&d->lock);
 
     while (!qatomic_read(&d->exiting)) {
-        if (d->pause_requested && !g_test_tone.active && !g_mixer_active_count) {
+        if (g_apu_held || (d->pause_requested && !g_test_tone.active && !g_mixer_active_count)) {
             d->is_idle = true;
             if (xa2_is_active())
                 xa2_expect_drain();     /* a pause, not an underrun */

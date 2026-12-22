@@ -1243,6 +1243,14 @@ void xbox_Nv2aFrameCounterFlip(void)
         frame_counter_bump(i);
 }
 
+/* 1 stops the count of RECOMP_VBLANK_WALLCLOCK, and a video timed by it; 0 lets it go on from there. */
+static volatile LONG g_frame_counters_held;
+
+void xbox_FrameCountersHold(int hold)
+{
+    InterlockedExchange(&g_frame_counters_held, hold);
+}
+
 static void frame_counters_tick(void)
 {
     DWORD now = GetTickCount();
@@ -1255,7 +1263,7 @@ static void frame_counters_tick(void)
      * which read as 37 Hz. Bump up to the number of 59.94 Hz fields since the first tick instead. */
     {
         static int wallclock = -1;
-        static LARGE_INTEGER freq, start;
+        static LARGE_INTEGER freq, start, last;
         static uint64_t done;
         LARGE_INTEGER q;
         uint64_t target;
@@ -1264,9 +1272,13 @@ static void frame_counters_tick(void)
             wallclock = getenv("RECOMP_VBLANK_WALLCLOCK") != NULL;
             QueryPerformanceFrequency(&freq);
             QueryPerformanceCounter(&start);
+            last = start;
         }
         if (wallclock) {
             QueryPerformanceCounter(&q);
+            if (g_frame_counters_held)
+                start.QuadPart += q.QuadPart - last.QuadPart;
+            last = q;
             target = (uint64_t)(q.QuadPart - start.QuadPart) * 60000u / ((uint64_t)freq.QuadPart * 1001u);
             for (; done < target; done++)
                 for (i = 0; i < g_frame_counter_count; i++)
