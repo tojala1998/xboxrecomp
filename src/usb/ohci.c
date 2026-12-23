@@ -193,6 +193,24 @@ static uint32_t *reg_of(OhciController *hc, uint32_t off)
 
 /* ---- register semantics ------------------------------------------------ */
 
+/* Set and clear register bits in one step.
+ *
+ * Two threads change these registers: the controller's own, and a guest
+ * thread or DPC writing them through ohci_write. A plain |= or &= is a read
+ * and a write with room between them for the other side's change, which is
+ * then undone: an acknowledged WritebackDoneHead comes back and the same done
+ * list is delivered again, or a new one is lost and the next pass publishes
+ * over a list the driver has not walked. */
+static void reg_set(uint32_t *r, uint32_t bits)
+{
+    InterlockedOr((volatile LONG *)r, (LONG)bits);
+}
+
+static void reg_clear(uint32_t *r, uint32_t bits)
+{
+    InterlockedAnd((volatile LONG *)r, (LONG)~bits);
+}
+
 static uint64_t ohci_read(void *dev, uint32_t off, int size)
 {
     OhciController *hc = (OhciController *)dev;
@@ -256,9 +274,9 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
          * a driver polls for exactly that. Leaving it set is a hang, and it
          * is the first thing a driver does, so it would be the only thing
          * anyone ever saw of this file. */
-        *r |= v;
+        reg_set(r, v);
         if (*r & CS_HCR) {
-            *r &= ~CS_HCR;
+            reg_clear(r, CS_HCR);
             hc->reg[HcControl / 4] &= ~0xC0u;    /* back to UsbReset state  */
             hc->reg[HcInterruptStatus / 4] = 0;
             hc->reg[HcInterruptEnable / 4] = 0;
@@ -281,16 +299,16 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
                 wr32(hcca + HCCA_DONE_HEAD, 0);
             hc->reg[HcDoneHead / 4] = 0;
         }
-        *r &= ~v;                       /* write 1 to clear                 */
+        reg_clear(r, v);                /* write 1 to clear                 */
         hc->ack_seq++;
         return;
 
     case HcInterruptEnable:
-        hc->reg[HcInterruptEnable / 4] |= v;
+        reg_set(&hc->reg[HcInterruptEnable / 4], v);
         return;
 
     case HcInterruptDisable:
-        hc->reg[HcInterruptEnable / 4] &= ~v;
+        reg_clear(&hc->reg[HcInterruptEnable / 4], v);
         return;
 
     case HcFmNumber:
@@ -332,12 +350,12 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
          * reset the port again, and enumeration looped forever one step from
          * finishing. The port looked healthy the whole time: connected,
          * enabled, powered. */
-        *ps &= ~(v & 0xFFFF0000u);
+        reg_clear(ps, v & 0xFFFF0000u);
 
-        if (v & PORT_W_CCS_CLEAR_ENABLE) *ps &= ~PORT_PES;
-        if (v & PORT_W_PES_SET_ENABLE)   *ps |= (*ps & PORT_CCS) ? PORT_PES : 0;
-        if (v & PORT_W_PPS_SET_POWER)    *ps |= PORT_PPS;
-        if (v & PORT_W_CLEAR_POWER)      *ps &= ~PORT_PPS;
+        if (v & PORT_W_CCS_CLEAR_ENABLE) reg_clear(ps, PORT_PES);
+        if (v & PORT_W_PES_SET_ENABLE)   reg_set(ps, (*ps & PORT_CCS) ? PORT_PES : 0);
+        if (v & PORT_W_PPS_SET_POWER)    reg_set(ps, PORT_PPS);
+        if (v & PORT_W_CLEAR_POWER)      reg_clear(ps, PORT_PPS);
         if (v & PORT_W_PRS_SET_RESET) {
             /* Reset completes immediately -- there is no wire to settle -- so
              * PRS is never observed set. What matters is what the driver
@@ -350,9 +368,9 @@ static void ohci_write(void *dev, uint32_t off, uint64_t val, int size)
              * stack from here would overwrite the stack pointer of the thread
              * being interrupted. */
             if (*ps & PORT_CCS)
-                *ps |= PORT_PES;
-            *ps |= PORT_PRSC;
-            hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+                reg_set(ps, PORT_PES);
+            reg_set(ps, PORT_PRSC);
+            reg_set(&hc->reg[HcInterruptStatus / 4], INTR_RHSC);
         }
         return;
     }
@@ -721,6 +739,7 @@ static int ohci_walk_eds(OhciController *hc, uint32_t ed, uint32_t *done_head)
         uint32_t ed0  = rd32(ed);
         uint32_t tail = rd32(ed + 4) & ED_PTR_MASK;
         uint32_t head = rd32(ed + 8);
+        const uint32_t was = head;
         int tguard = 0;
 
         if (s_trace) {
@@ -754,7 +773,10 @@ static int ohci_walk_eds(OhciController *hc, uint32_t ed, uint32_t *done_head)
                 break;
             }
         }
-        wr32(ed + 8, head);
+        /* HeadP is the driver's to edit on an endpoint with nothing queued:
+         * written back only when a transfer moved it. */
+        if (head != was)
+            wr32(ed + 8, head);
         ed = rd32(ed + 12) & ED_PTR_MASK;
     }
 
@@ -769,7 +791,7 @@ static void ohci_publish_done(OhciController *hc, uint32_t done_head)
     if (hcca)
         wr32(hcca + HCCA_DONE_HEAD, done_head);
     hc->reg[HcDoneHead / 4] = done_head;
-    hc->reg[HcInterruptStatus / 4] |= INTR_WDH;
+    reg_set(&hc->reg[HcInterruptStatus / 4], INTR_WDH);
 }
 
 /* Both runners add to the caller's done queue rather than publishing their
@@ -969,7 +991,7 @@ static void ohci_raise(OhciController *hc, uint32_t source)
     uint32_t enable = hc->reg[HcInterruptEnable / 4];
     int claimed;
 
-    hc->reg[HcInterruptStatus / 4] |= source;
+    reg_set(&hc->reg[HcInterruptStatus / 4], source);
 
     if (!(enable & INTR_MIE) || !(enable & source))
         return;
@@ -1080,16 +1102,16 @@ static void ohci_hotplug(OhciController *hc, unsigned port)
         s_pad_unplugged = 1;
         had_pad = 0;
         presses = mkb_activity();
-        *ps &= ~(PORT_CCS | PORT_PES);
-        *ps |= PORT_CSC;
-        hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+        reg_clear(ps, PORT_CCS | PORT_PES);
+        reg_set(ps, PORT_CSC);
+        reg_set(&hc->reg[HcInterruptStatus / 4], INTR_RHSC);
         fprintf(stderr, "  [OHCI0] controller gone: pad unplugged from port %u\n", port + 1);
         fflush(stderr);
     } else if (present || (mkb_enabled() && mkb_activity() != presses)) {
         s_pad_unplugged = 0;
         had_pad = present;
-        *ps |= PORT_CCS | PORT_CSC;
-        hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+        reg_set(ps, PORT_CCS | PORT_CSC);
+        reg_set(&hc->reg[HcInterruptStatus / 4], INTR_RHSC);
         fprintf(stderr, "  [OHCI0] pad plugged back in on port %u (%s)\n", port + 1,
                 present ? "controller" : "keyboard");
         fflush(stderr);
@@ -1176,8 +1198,8 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
             const char *pspec = getenv("RECOMP_USB_PORT");
             unsigned port = pspec ? (unsigned)atoi(pspec) : (s_ndp >= 4 ? 2u : 0u);
             if (port >= s_ndp) port = s_ndp - 1u;
-            hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
-            hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+            reg_set(&hc->reg[(HcRhPortStatus1 + port * 4) / 4], PORT_CCS | PORT_CSC);
+            reg_set(&hc->reg[HcInterruptStatus / 4], INTR_RHSC);
             plugged = 1;
             s_plugged_pads = 1;
             first_port = port;
@@ -1194,8 +1216,8 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
             && usb_gamepad_configured(s_plugged_pads - 1)) {
             if (++settle > 50) {                 /* ~1 s after the last */
                 unsigned port = (first_port + (unsigned)s_plugged_pads) % s_ndp;
-                hc->reg[(HcRhPortStatus1 + port * 4) / 4] |= PORT_CCS | PORT_CSC;
-                hc->reg[HcInterruptStatus / 4] |= INTR_RHSC;
+                reg_set(&hc->reg[(HcRhPortStatus1 + port * 4) / 4], PORT_CCS | PORT_CSC);
+                reg_set(&hc->reg[HcInterruptStatus / 4], INTR_RHSC);
                 fprintf(stderr, "  [OHCI0] pad %d arriving on port %u%c",
                         s_plugged_pads + 1, port + 1, 10);
                 fflush(stderr);
@@ -1230,7 +1252,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
              * controller zeroes, so a dword write is what hardware does. */
             if (hcca)
                 wr32(hcca + 0x80, hc->reg[HcFmNumber / 4]);
-            hc->reg[HcInterruptStatus / 4] |= INTR_SF;
+            reg_set(&hc->reg[HcInterruptStatus / 4], INTR_SF);
         }
 
         /* Be the bus master. ControlListEnable in HcControl says the driver
@@ -1272,13 +1294,13 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
          && guest_ok(hc->reg[HcBulkHeadED / 4] & ED_PTR_MASK, 16)) {
             if (ohci_walk_eds(hc, hc->reg[HcBulkHeadED / 4] & ED_PTR_MASK,
                               &pass_done))
-                hc->reg[HcCommandStatus / 4] &= ~0x04u;   /* BLF consumed */
+                reg_clear(&hc->reg[HcCommandStatus / 4], 0x04u);   /* BLF consumed */
         }
 
         if ((control & 0x10u)
          && guest_ok(hc->reg[HcControlHeadED / 4] & ED_PTR_MASK, 16)) {
             if (ohci_run_control_list(hc, &pass_done))
-                hc->reg[HcCommandStatus / 4] &= ~0x02u;   /* CLF consumed */
+                reg_clear(&hc->reg[HcCommandStatus / 4], 0x02u);   /* CLF consumed */
         }
 
         /* One done queue per pass, covering all three lists.
