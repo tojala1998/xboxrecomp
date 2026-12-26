@@ -1134,6 +1134,54 @@ VOID __stdcall xbox_KeQuerySystemTime(PLARGE_INTEGER CurrentTime)
         + (delta % s_time_freq_counts) * 10000000LL / s_time_freq_counts;
 }
 
+/* A title held by its host (a menu over it, say) stands still, but this clock
+ * doesn't, and a library in it that plans ahead by it finds all its plans late
+ * by the length of the hold. DirectSound does: it gives a packet of a stream back
+ * at a time it worked out beforehand, and afterwards every packet took that much
+ * longer, so a movie waited seconds for each. For the code from lo up to hi the
+ * clock leaves out the time held. The rest of the title goes on seeing the real
+ * one, for the dates of its files. */
+static uint32_t s_held_lo, s_held_hi;
+static LONGLONG s_held_since, s_held_total;
+static SRWLOCK s_held_lock = SRWLOCK_INIT;
+
+void xbox_SystemTimeHoldFor(uint32_t lo, uint32_t hi)
+{
+    s_held_lo = lo;
+    s_held_hi = hi;
+}
+
+void xbox_SystemTimeHold(int hold)
+{
+    LARGE_INTEGER now;
+
+    AcquireSRWLockExclusive(&s_held_lock);
+    xbox_KeQuerySystemTime(&now);
+    if (hold && !s_held_since)
+        s_held_since = now.QuadPart;
+    else if (!hold && s_held_since) {
+        s_held_total += now.QuadPart - s_held_since;
+        s_held_since = 0;
+    }
+    ReleaseSRWLockExclusive(&s_held_lock);
+}
+
+/* The time as the code at `caller` is to see it. */
+void xbox_SystemTimeFor(uint32_t caller, PLARGE_INTEGER time)
+{
+    if (caller < s_held_lo || caller >= s_held_hi) {
+        xbox_KeQuerySystemTime(time);
+        return;
+    }
+    AcquireSRWLockShared(&s_held_lock);
+    if (s_held_since)
+        time->QuadPart = s_held_since;
+    else
+        xbox_KeQuerySystemTime(time);
+    time->QuadPart -= s_held_total;
+    ReleaseSRWLockShared(&s_held_lock);
+}
+
 /* ============================================================================
  * Processor Stall
  *

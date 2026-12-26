@@ -1942,7 +1942,9 @@ static void bridge_KeQueryPerformanceFrequency(void)
 static void bridge_KeQuerySystemTime(void)
 {
     uint32_t time_ptr = STACK_ARG(0);
-    xbox_KeQuerySystemTime(XBOX_TO_NATIVE(time_ptr));
+    extern void xbox_SystemTimeFor(uint32_t caller, PLARGE_INTEGER time);
+    if (time_ptr)
+        xbox_SystemTimeFor(g_xbox_kernel_caller, (PLARGE_INTEGER)XBOX_TO_NATIVE(time_ptr));
     g_eax = 0;
 }
 
