@@ -57,6 +57,8 @@ typedef struct {
     DWORD          held;        /* the pad's own buttons, before the map */
     DWORD          packet;
     int            have;        /* a report has arrived */
+    LONG           plain;       /* s_plain as the last report was read */
+    DWORD          stale;       /* held since before it changed, and does something else now */
     volatile LONG  rumble;      /* strong << 8 | weak, wanted */
     LONG           rumble_sent;
     volatile LONG  light;       /* 0xRRGGBB wanted, or -1 to leave the light bar alone */
@@ -98,6 +100,14 @@ static DWORD    s_map[P_COUNT];  /* targets each button presses */
 static FILETIME s_map_time;
 static int      s_map_file;      /* the map came from controller.ini */
 static volatile LONG s_map_version;
+static volatile LONG s_plain;    /* the pad's main buttons are themselves for now */
+
+/* What a button presses, in play or in a menu. The ones an Xbox pad doesn't have
+ * keep what the map gives them. */
+static DWORD map_target(int button, LONG plain)
+{
+    return plain && button < P_TARGETS ? BIT(button) : s_map[button];
+}
 
 static void map_defaults(DWORD *map)
 {
@@ -197,25 +207,36 @@ static void map_load(void)
     fprintf(stderr, "  [sony] controller layout loaded\n");
 }
 
-/* What the held buttons press. L2 and R2 stay analog on a trigger. */
-static void map_apply(XINPUT_GAMEPAD *g, DWORD held, BYTE l2, BYTE r2)
+/* What the held buttons press. L2 and R2 stay analog on a trigger. A button that
+ * does something else now that a menu has opened or closed has to be let go first:
+ * the press that closed the menu is not one for the game. */
+static void map_apply(SonyPad *s, XINPUT_GAMEPAD *g, DWORD held, BYTE l2, BYTE r2)
 {
+    const LONG plain = s_plain;
     int i, t;
+
+    held |= (l2 >= TRIGGER_ON ? BIT(P_L2) : 0) | (r2 >= TRIGGER_ON ? BIT(P_R2) : 0);
     g->wButtons = 0;
     g->bLeftTrigger = g->bRightTrigger = 0;
     AcquireSRWLockShared(&s_map_lock);
+    for (i = 0; plain != s->plain && i < P_COUNT; i++)
+        if (map_target(i, 0) != map_target(i, 1))
+            s->stale |= BIT(i);
+    s->plain = plain;
+    s->stale &= held;
     for (i = 0; i < P_COUNT; i++) {
-        BYTE v = i == P_L2 ? l2 : i == P_R2 ? r2 : (held & BIT(i)) ? 255 : 0;
+        const DWORD to = map_target(i, plain);
+        BYTE v = (s->stale & BIT(i)) ? 0 : i == P_L2 ? l2 : i == P_R2 ? r2 : (held & BIT(i)) ? 255 : 0;
         if (!v)
             continue;
-        if ((s_map[i] & BIT(P_L2)) && v > g->bLeftTrigger)
+        if ((to & BIT(P_L2)) && v > g->bLeftTrigger)
             g->bLeftTrigger = v;
-        if ((s_map[i] & BIT(P_R2)) && v > g->bRightTrigger)
+        if ((to & BIT(P_R2)) && v > g->bRightTrigger)
             g->bRightTrigger = v;
         if (v < TRIGGER_ON)
             continue;
         for (t = 0; t < P_TARGETS; t++)
-            if (s_map[i] & BIT(t))
+            if (to & BIT(t))
                 g->wButtons |= P_XINPUT[t];
     }
     ReleaseSRWLockShared(&s_map_lock);
@@ -278,18 +299,18 @@ static DWORD buttons(BYTE hatface, BYTE b, BYTE ps)
 }
 
 /* p at LX: LX LY RX RY hat|face buttons PS L2 R2 */
-static DWORD parse_ds4_layout(XINPUT_GAMEPAD *g, const BYTE *p)
+static DWORD parse_ds4_layout(SonyPad *s, XINPUT_GAMEPAD *g, const BYTE *p)
 {
     DWORD held = buttons(p[4], p[5], p[6]);     /* p[6] above the low two bits is a counter */
     g->sThumbLX = axis(p[0], 0); g->sThumbLY = axis(p[1], 1);
     g->sThumbRX = axis(p[2], 0); g->sThumbRY = axis(p[3], 1);
-    map_apply(g, held, p[7], p[8]);
+    map_apply(s, g, held, p[7], p[8]);
     return held;
 }
 
 /* p at LX: LX LY RX RY L2 R2 counter hat|face buttons PS. The Edge's extra
  * buttons are the top four bits of the last one. */
-static DWORD parse_ds_layout(XINPUT_GAMEPAD *g, const BYTE *p, int edge)
+static DWORD parse_ds_layout(SonyPad *s, XINPUT_GAMEPAD *g, const BYTE *p, int edge)
 {
     DWORD held = buttons(p[7], p[8], p[9]);
     if (p[9] & 0x04) held |= BIT(P_MUTE);
@@ -301,7 +322,7 @@ static DWORD parse_ds_layout(XINPUT_GAMEPAD *g, const BYTE *p, int edge)
     }
     g->sThumbLX = axis(p[0], 0); g->sThumbLY = axis(p[1], 1);
     g->sThumbRX = axis(p[2], 0); g->sThumbRY = axis(p[3], 1);
-    map_apply(g, held, p[4], p[5]);
+    map_apply(s, g, held, p[4], p[5]);
     return held;
 }
 
@@ -310,12 +331,12 @@ static int parse(SonyPad *s, const BYTE *r, DWORD n, XINPUT_GAMEPAD *g, DWORD *h
 {
     memset(g, 0, sizeof *g);
     if (s->kind == KIND_DS4) {
-        if (r[0] == 0x01 && n >= 10) { *held = parse_ds4_layout(g, r + 1); return 1; }
-        if (r[0] == 0x11 && n >= 12) { *held = parse_ds4_layout(g, r + 3); return 1; }
+        if (r[0] == 0x01 && n >= 10) { *held = parse_ds4_layout(s, g, r + 1); return 1; }
+        if (r[0] == 0x11 && n >= 12) { *held = parse_ds4_layout(s, g, r + 3); return 1; }
     } else {
-        if (r[0] == 0x01 && !s->bt && n >= 11) { *held = parse_ds_layout(g, r + 1, s->edge); return 1; }
-        if (r[0] == 0x01 && s->bt && n >= 10)  { *held = parse_ds4_layout(g, r + 1); return 1; }
-        if (r[0] == 0x31 && n >= 12)           { *held = parse_ds_layout(g, r + 2, s->edge); return 1; }
+        if (r[0] == 0x01 && !s->bt && n >= 11) { *held = parse_ds_layout(s, g, r + 1, s->edge); return 1; }
+        if (r[0] == 0x01 && s->bt && n >= 10)  { *held = parse_ds4_layout(s, g, r + 1); return 1; }
+        if (r[0] == 0x31 && n >= 12)           { *held = parse_ds_layout(s, g, r + 2, s->edge); return 1; }
     }
     return 0;
 }
@@ -719,6 +740,16 @@ void sony_map_set(int button, DWORD targets)
     s_map[button] = targets & (BIT(P_TARGETS) - 1);
     ReleaseSRWLockExclusive(&s_map_lock);
     InterlockedIncrement(&s_map_version);
+}
+
+void sony_map_plain(int on)
+{
+    InterlockedExchange(&s_plain, on != 0);
+}
+
+int sony_map_is_plain(void)
+{
+    return s_plain != 0;
 }
 
 LONG sony_map_version(void)

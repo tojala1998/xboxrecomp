@@ -36,6 +36,10 @@ const char *sony_button_name(int button);
 int sony_target_count(void);
 DWORD sony_map_get(int button);
 void sony_map_set(int button, DWORD targets);
+/* For menus: while this is on, each button that an Xbox pad has too is itself,
+ * whatever it is mapped to. */
+void sony_map_plain(int on);
+int sony_map_is_plain(void);
 /* Another number whenever the map has changed, from the menu or the file. */
 LONG sony_map_version(void);
 
