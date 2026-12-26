@@ -66,6 +66,8 @@ typedef struct {
 
 static SonyPad s_pads[SONY_MAX_PADS];
 static volatile LONG s_light = -1;      /* for pads yet to be connected, too */
+static volatile LONG s_closing;
+#define OWN_LIGHT 0x000040              /* the blue a pad has by itself */
 
 /* The pad's own buttons. Those up to P_R3 are also what a button can be
  * mapped to, in the same order. */
@@ -95,6 +97,7 @@ static SRWLOCK  s_map_lock = SRWLOCK_INIT;
 static DWORD    s_map[P_COUNT];  /* targets each button presses */
 static FILETIME s_map_time;
 static int      s_map_file;      /* the map came from controller.ini */
+static volatile LONG s_map_version;
 
 static void map_defaults(DWORD *map)
 {
@@ -190,6 +193,7 @@ static void map_load(void)
     AcquireSRWLockExclusive(&s_map_lock);
     memcpy(s_map, map, sizeof s_map);
     ReleaseSRWLockExclusive(&s_map_lock);
+    InterlockedIncrement(&s_map_version);
     fprintf(stderr, "  [sony] controller layout loaded\n");
 }
 
@@ -714,11 +718,17 @@ void sony_map_set(int button, DWORD targets)
     AcquireSRWLockExclusive(&s_map_lock);
     s_map[button] = targets & (BIT(P_TARGETS) - 1);
     ReleaseSRWLockExclusive(&s_map_lock);
+    InterlockedIncrement(&s_map_version);
+}
+
+LONG sony_map_version(void)
+{
+    return s_map_version;
 }
 
 void sony_rumble(int id, WORD strong, WORD weak)
 {
-    if (id < 0 || id >= SONY_MAX_PADS || !s_pads[id].active)
+    if (s_closing || id < 0 || id >= SONY_MAX_PADS || !s_pads[id].active)
         return;
     InterlockedExchange(&s_pads[id].rumble, (LONG)((strong >> 8) << 8 | (weak >> 8)));
 }
@@ -726,10 +736,35 @@ void sony_rumble(int id, WORD strong, WORD weak)
 void sony_light(LONG rgb)
 {
     int i;
-    if (rgb < 0 || InterlockedExchange(&s_light, rgb) == rgb)
+    if (s_closing || rgb < 0 || InterlockedExchange(&s_light, rgb) == rgb)
         return;
     for (i = 0; i < SONY_MAX_PADS; i++)
         InterlockedExchange(&s_pads[i].light, rgb);
+}
+
+void sony_close(void)
+{
+    const LONG light = s_light < 0 ? -1 : OWN_LIGHT;
+    const DWORD began = GetTickCount();
+    int i, waiting = 1;
+
+    InterlockedExchange(&s_closing, 1);
+    for (i = 0; i < SONY_MAX_PADS; i++) {
+        InterlockedExchange(&s_pads[i].rumble, 0);
+        if (light >= 0)
+            InterlockedExchange(&s_pads[i].light, light);
+    }
+    while (waiting && GetTickCount() - began < 500) {
+        for (i = waiting = 0; i < SONY_MAX_PADS; i++)
+            if (s_pads[i].active && s_pads[i].have
+                && (s_pads[i].rumble_sent || (light >= 0 && s_pads[i].light_sent != light)))
+                waiting = 1;
+        if (waiting)
+            Sleep(5);
+    }
+    if (light >= 0)
+        fprintf(stderr, "  [sony] light bar given back%s\n", waiting ? ": no answer" : "");
+    fflush(stderr);
 }
 
 #endif /* _WIN32 */

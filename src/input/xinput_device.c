@@ -256,6 +256,11 @@ int xbox_InputPadInUse(void)
     return g_pad_in_use;
 }
 
+int xbox_InputPadSony(void)
+{
+    return g_port_sony[0] >= 0;
+}
+
 static int pushed(SHORT v)
 {
     return v > 10000 || v < -10000;     /* well past a worn stick's drift */
@@ -536,6 +541,11 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
     pCaps->SubType = 1;   /* XINPUT_DEVSUBTYPE_GAMEPAD */
     pCaps->Flags   = 0;
     return ERROR_SUCCESS;
+}
+
+int xbox_InputPadSony(void)
+{
+    return 0;
 }
 
 #endif /* _WIN32 */

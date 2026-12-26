@@ -125,6 +125,9 @@ int xbox_InputOverlayPad(WORD *buttons, SHORT *lx, SHORT *ly, DWORD *sony);
 /* Whether anything on that pad was held or pushed at the last
  * xbox_InputOverlayPad call. */
 int xbox_InputPadInUse(void);
+/* Whether player 1's pad is a Sony one read directly, so that its buttons can be
+ * remapped (hid_sony.h). */
+int xbox_InputPadSony(void);
 
 /**
  * Get controller capabilities.

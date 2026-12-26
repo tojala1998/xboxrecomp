@@ -23,6 +23,11 @@ void sony_rumble(int id, WORD strong, WORD weak);
  * the first call. */
 void sony_light(LONG rgb);
 
+/* Before the program ends: a pad keeps what it was last told, so the motors stop
+ * and the light bar, if it was given a colour, gets the pad's own back. Waits for
+ * it to be sent, half a second at most. Nothing else is sent after it. */
+void sony_close(void);
+
 /* Remapping, for a settings menu. Buttons are numbered from 0 up to the first
  * sony_button_name that is NULL; the first sony_target_count() of them are
  * also what a button can be mapped to, as bits of a mask. sony_map_set works
@@ -31,6 +36,8 @@ const char *sony_button_name(int button);
 int sony_target_count(void);
 DWORD sony_map_get(int button);
 void sony_map_set(int button, DWORD targets);
+/* Another number whenever the map has changed, from the menu or the file. */
+LONG sony_map_version(void);
 
 /* The pad's own buttons held now, whatever they are mapped to, and the XInput
  * buttons they would be without a map. */
