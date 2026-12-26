@@ -648,12 +648,12 @@ static BOOL CALLBACK start(PINIT_ONCE once, PVOID param, PVOID *ctx)
     int i;
     (void)once; (void)param; (void)ctx;
     s_off = e && *e == '0';
+    map_defaults(s_map);
+    map_load();                 /* it can be asked for without a pad */
     for (i = 0; i < SONY_MAX_PADS; i++)
         InitializeSRWLock(&s_pads[i].lock);
     if (s_off)
         return TRUE;
-    map_defaults(s_map);
-    map_load();
     scan();
     t = CreateThread(NULL, 0, scanner, NULL, 0, NULL);
     if (t)
